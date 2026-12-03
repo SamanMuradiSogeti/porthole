@@ -11,6 +11,9 @@
 // - The title: reported whenever it changes, so the app can show it as the
 //   tab's title.
 //
+// - Frames: a page that another site's page shows in a frame says so, so its
+//   requests go without the cookies that site should not be able to use.
+//
 // All of them talk to the app page (our top window).
 // Needs codec.js loaded first.
 (() => {
@@ -18,14 +21,62 @@
   const Native = globalThis.WebSocket;
   const initialCookies = globalThis.__tailnetCookies;
   delete globalThis.__tailnetCookies;
+  const recheck = globalThis.__tailnetRecheck;
+  delete globalThis.__tailnetRecheck;
   if (!info?.upstream || !Native || window.top === window) return;
   const upstream = new URL(info.upstream);
+
+  // --- Frames ---------------------------------------------------------------
+  //
+  // The app's frame stands for the browser tab. Any page between this one
+  // and the app is a page that put this one in a frame, as it could on the
+  // real tailnet.
+
+  // The pages this one is framed in, nearest first, as the tailnet would
+  // name their origins; null for one that cannot be named. The app is left
+  // out. Where the browser does not list them (Firefox), only pages of this
+  // site can be named, and the top window is taken to be the app.
+  const framers = (() => {
+    const listed = location.ancestorOrigins ? [...location.ancestorOrigins] : null;
+    const name = (origin) => {
+      if (!origin || origin === "null") return null;
+      if (origin === location.origin) return upstream.origin;
+      try {
+        const u = new URL(origin);
+        const [label, ...rest] = u.host.split(".");
+        if (`${u.protocol}//${rest.join(".")}` === info.appOrigin) return TailnetCodec.decodeLabel(label) ?? origin;
+      } catch { /* not an address */ }
+      return origin;
+    };
+    const out = [];
+    for (let w = window, i = 0; w !== w.parent; i++) {
+      w = w.parent;
+      let origin = listed ? listed[i] : null;
+      if (!listed) { try { origin = w.location.origin; } catch { /* another site's page */ } }
+      if (w === window.top && (!listed || origin === info.appOrigin)) break;
+      out.push(name(origin));
+    }
+    return out;
+  })();
+
+  // The first page of another site that this one is framed in: undefined if
+  // there is none, null if there is one that cannot be named. Requests from
+  // a page framed like that are the other site's doing as far as cookies go.
+  const framedBy = framers.find((origin) => origin !== upstream.origin);
+  const framed = framers.some((origin) => origin !== upstream.origin);
+  // The app can only guess this when the page is asked for (see serve in
+  // bridge.js), so it is told for certain: always when the guess was "framed"
+  // (recheck), which this may be here to correct.
+  if (framed || recheck) {
+    navigator.serviceWorker?.controller?.postMessage(framed ? { type: "tailnet-framed", by: framedBy ?? null } : { type: "tailnet-framed", clear: true });
+  }
 
   // --- Address --------------------------------------------------------------
   //
   // Only the page shown in the app's frame reports, not frames inside it.
-  // "push" and "replace" say what happened to this frame's history; "move"
-  // is a step through it or a change of the part after "#".
+  // "load" is this page arriving; "push" and "replace" say what happened to
+  // this frame's history; "move" is a step through it or a change of the
+  // part after "#".
   if (window.parent === window.top) {
     const tell = (how) => top.postMessage(
       { type: "tailnet-location", path: location.pathname + location.search + location.hash, how },
@@ -40,7 +91,18 @@
     }
     addEventListener("popstate", () => tell("move"));
     addEventListener("hashchange", () => tell("move"));
-    tell("replace");
+    tell("load");
+
+    // The app took this page for a frame on another site's page and asked
+    // for it without the user's cookies, when it is the app's own frame
+    // coming here by a route the app cannot see (the browser's back button,
+    // say). Now that the app has heard where its frame is, load the page
+    // again, once.
+    if (recheck && !framers.length && performance.getEntriesByType?.("navigation")[0]?.type !== "reload") {
+      window.stop();
+      location.reload();
+      return;
+    }
 
     // The title, whenever it changes. This script runs before the page's own
     // <title> is parsed, so the first report comes from the watcher.
@@ -70,7 +132,16 @@
   // a local copy: seeded by the service worker with the page, updated at once
   // on writes, and refreshed from the node whenever it says cookies changed.
   // HttpOnly cookies never leave the node.
-  {
+  //
+  // A page framed by another site gets no cookies and cannot set any.
+  if (framed) {
+    Object.defineProperty(Document.prototype, "cookie", {
+      configurable: true,
+      enumerable: true,
+      get() { return ""; },
+      set() {},
+    });
+  } else {
     const parse = (text) => {
       const map = new Map();
       for (const part of String(text).split("; ")) {
@@ -173,7 +244,7 @@
       this.#port.onmessage = (ev) => this.#receive(ev.data);
       live.add(this);
       top.postMessage(
-        { type: "tailnet-websocket", url: target, protocols: [].concat(protocols).map(String) },
+        { type: "tailnet-websocket", url: target, protocols: [].concat(protocols).map(String), ...(framed ? { from: framedBy ?? null } : {}) },
         info.appOrigin, [channel.port2]);
     }
 

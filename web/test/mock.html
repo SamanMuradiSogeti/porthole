@@ -112,6 +112,9 @@ addEventListener("load", async () => {
 });
 <\/script>`;
 
+// Where the fake site is shown, for the other site's pages that point at it.
+const FAKE_SHOWN = TailnetCodec.siteOrigin(new URL("http://fake.ts.net"), location);
+
 // Mirrors the node's request() contract.
 async function fakeSites(req) {
   seen.push(req);
@@ -119,6 +122,22 @@ async function fakeSites(req) {
   const reply = (status, headers, body = "") => ({ status, statusText: "", url: req.url, headers, body: enc(body) });
   const html = (body) => reply(200, [["Content-Type", "text/html; charset=utf-8"]], body);
   if (u.hostname === "down.ts.net") throw new Error("dial tcp: host is down");
+  // Another site's page posting a form to the fake site, as a forgery would.
+  if (u.origin === "http://other.ts.net:8080" && u.pathname === "/forge") {
+    return html(`<title>Forge</title><body><form id="f" method="POST" action="${FAKE_SHOWN}/submit"><input name="q" value="forged"></form>
+<script>document.getElementById("f").submit();<\/script>`);
+  }
+  // Another site's page showing the fake site in a frame, with the referrer hidden.
+  if (u.origin === "http://other.ts.net:8080" && u.pathname === "/frames") {
+    return html(`<title>Frames</title><body><iframe referrerpolicy="no-referrer" src="${FAKE_SHOWN}/landed?from=frame"></iframe>`);
+  }
+  // The same with pages of the fake site that do and do not allow it.
+  if (u.origin === "http://other.ts.net:8080" && u.pathname === "/frames-refused") {
+    return html(`<title>Frames</title><body><iframe src="${FAKE_SHOWN}/"></iframe>`);
+  }
+  if (u.origin === "http://other.ts.net:8080" && u.pathname === "/frames-allowed") {
+    return html(`<title>Frames</title><body><iframe src="${FAKE_SHOWN}/framed"></iframe>`);
+  }
   if (u.origin === "http://other.ts.net:8080") return html(`<title>Other</title><body>other site ${u.pathname}${REPORT}`);
   if (u.origin !== "http://fake.ts.net") return reply(404, [], "wrong origin " + u.origin);
   switch (u.pathname) {
@@ -126,7 +145,7 @@ async function fakeSites(req) {
       return reply(200, [
         ["Content-Type", "text/html; charset=utf-8"],
         ["X-Frame-Options", "DENY"],
-        ["Content-Security-Policy", "default-src 'none'; frame-ancestors 'none'"],
+        ["Content-Security-Policy", "frame-ancestors 'none'"],
         ["Content-Length", "999999"],
         ["Set-Cookie", "csrftoken=abc; Path=/"],
         ["Set-Cookie", "sid=secret; Path=/; HttpOnly"],
@@ -167,6 +186,42 @@ history.replaceState(null, "", "/spa/two");
 addEventListener("hashchange", () => top.postMessage({ t: "spa" }, "*"));
 location.hash = "part";
 <\/script>`);
+    // A page that lets the other site show it in a frame, and there asks
+    // for what a logged-in page would. The wait lets the app hear that the
+    // page is framed first.
+    case "/framed":
+      return reply(200, [["Content-Type", "text/html"], ["X-Frame-Options", "DENY"],
+        ["Content-Security-Policy", "frame-ancestors http://other.ts.net:8080"]],
+        `<title>Framed</title><body><script>
+setTimeout(async () => {
+  await fetch("/cookie-echo");
+  // Frames the page makes without loading anything into them.
+  const blank = document.createElement("iframe");
+  document.body.append(blank);
+  await blank.contentWindow.fetch("/cookie-echo?blank");
+  const written = document.createElement("iframe");
+  written.srcdoc = "<script>fetch('/cookie-echo?srcdoc').then(() => parent.postMessage('srcdoc', '*'));<" + "/script>";
+  const writtenDone = new Promise((r) => { addEventListener("message", (e) => { if (e.data === "srcdoc") r(); }); setTimeout(r, 3000); });
+  document.body.append(written);
+  await writtenDone;
+  const worker = new Worker("/worker.js");
+  const workerDone = new Promise((r) => { worker.onmessage = r; worker.onerror = r; setTimeout(r, 3000); });
+  const ws = new WebSocket("ws://" + location.host + "/echo");
+  ws.onopen = async () => { ws.close(); await workerDone; top.postMessage({ t: "framed", cookie: document.cookie }, "*"); };
+}, 300);
+<\/script>`);
+    case "/worker.js": return reply(200, [["Content-Type", "text/javascript"]], `fetch("/cookie-echo?worker").then(() => postMessage("done"));`);
+    // A page with a policy on scripts: one named by a nonce, one from the
+    // site's real address, and one inline that the policy does not allow.
+    case "/csp":
+      return reply(200, [["Content-Type", "text/html"],
+        ["Content-Security-Policy", "default-src 'none'; script-src 'nonce-abc' http://fake.ts.net; frame-ancestors 'none'"]],
+        `<title>Policy</title><body><script>window.sneaked = true;<\/script><script src="/rel.js"><\/script>
+<script nonce="abc">top.postMessage({ t: "csp", sneaked: window.sneaked === true, relLoaded: window.relLoaded === true, ours: WebSocket.name }, "*");<\/script>`);
+    // A link to the site's own page that hides the referrer.
+    case "/quiet":
+      return html(`<title>Quiet</title><body><a id="q" rel="noreferrer" href="/landed?from=quiet">go</a>
+<script>document.getElementById("q").click();<\/script>`);
     case "/landed": return html(`<title>Landed</title><body>landed${REPORT}`);
     case "/submit": {
       const id = String(nextId++);
@@ -231,6 +286,7 @@ const results = [];
 const check = (name, ok, detail = "") => results.push(`${ok ? "PASS" : "FAIL"}  ${name}${ok ? "" : "  : " + (typeof detail === "string" ? detail : JSON.stringify(detail))}`);
 const header = (req, name) => req?.headers.find(([k]) => k.toLowerCase() === name)?.[1];
 const lastSeen = (path) => seen.findLast((r) => new URL(r.url).pathname === path);
+const origins = (req) => (req?.headers ?? []).filter(([k]) => k.toLowerCase() === "origin").map(([, v]) => v).join();
 
 // Wait for a message from a fake page.
 function next(pred, what) {
@@ -287,6 +343,9 @@ async function run() {
   check("fetch: custom request header forwarded", header(seen.find((r) => r.url.endsWith("/api") && r.method === "GET"), "x-mine") === "1");
   check("fetch follows a same-site redirect", out.apiRedirect.status === 200 && out.apiRedirect.json?.ok === true, out.apiRedirect);
   check("fetch PUT: method and Origin", out.put.method === "PUT" && header(seen.find((r) => r.method === "PUT"), "origin") === "http://fake.ts.net", out.put);
+  check("fetch PUT: one Origin, and the node is told the site itself asked",
+    origins(seen.find((r) => r.method === "PUT")) === "http://fake.ts.net" && seen.find((r) => r.method === "PUT").from === "http://fake.ts.net", origins(seen.find((r) => r.method === "PUT")));
+  check("a page the user opens counts as the site's own, in a tab", lastSeen("/").from === "http://fake.ts.net" && lastSeen("/").topLevel === true, [lastSeen("/").from, lastSeen("/").topLevel]);
   check("binary body intact", out.bytes === "0,255,128,7", out.bytes);
   check("204 passes through", out.nocontent === 204, String(out.nocontent));
   check("404 passes through", out.missing === 404, String(out.missing));
@@ -330,6 +389,8 @@ async function run() {
   check("form POST lands on the expected address", page.path.startsWith("/posted?id="), page.href);
   check("form POST method, body and content type", posted.method === "POST" && posted.body === "q=h%C3%A9llo" && posted.type === "application/x-www-form-urlencoded", posted);
 
+  check("form POST carries one Origin, the site's own", origins(lastSeen("/submit")) === "http://fake.ts.net" && lastSeen("/submit").from === "http://fake.ts.net", origins(lastSeen("/submit")));
+
   // 4. Navigation redirected to a different tailnet site moves to that site's subdomain.
   wait = next((d) => d.t === "page" && d.title === "Other", "other site");
   await bridge.go("http://fake.ts.net/?do=cross");
@@ -339,9 +400,79 @@ async function run() {
   check("other site reported to the app", navigated.at(-1) === "http://other.ts.net:8080/hello", navigated);
   check("each site only requested its own origin", seen.every((r) => ["http://fake.ts.net", "http://other.ts.net:8080"].includes(new URL(r.url).origin)));
 
+  check("a page reached through another site's redirect is marked as sent by that site",
+    lastSeen("/hello").from === "http://fake.ts.net" && lastSeen("/hello").topLevel === true, [lastSeen("/hello").from, lastSeen("/hello").topLevel]);
+
+  let from;
+  // 4a. Requests another site causes say so, so the site can refuse them and
+  // the node can hold back SameSite cookies.
+  from = seen.length;
+  wait = next((d) => d.t === "page" && d.title === "Posted", "page after a form posted by another site");
+  await bridge.go("http://other.ts.net:8080/forge");
+  await wait;
+  let forged = lastSeen("/submit");
+  check("a form posted by another site names that site in Origin, once", origins(forged) === "http://other.ts.net:8080", origins(forged));
+  check("a form posted by another site is marked as such for cookies", forged.from === "http://other.ts.net:8080" && forged.topLevel === false, [forged.from, forged.topLevel]);
+  // Where the form led looked like a frame on the other site's page at first,
+  // and was asked for again once it turned out to be the app's own frame.
+  const landings = seen.slice(from).filter((r) => new URL(r.url).pathname === "/posted");
+  const asOurs = (r) => r?.from === "http://fake.ts.net" || r?.topLevel === true;
+  check("a page taken for another site's frame is asked for again once it is known to be ours",
+    landings.length === 2 && landings[0].from === "http://other.ts.net:8080" && !asOurs(landings[0]) && asOurs(landings[1]), landings.map((r) => [r.from, r.topLevel]));
+
+  wait = next((d) => d.t === "page" && d.path === "/landed?from=frame", "the site in another site's frame");
+  await bridge.go("http://other.ts.net:8080/frames");
+  await wait;
+  forged = seen.findLast((r) => r.url.endsWith("/landed?from=frame"));
+  check("a frame on another site's page does not change the address the app shows", navigated.at(-1) === "http://other.ts.net:8080/frames", navigated.at(-1));
+  check("a frame on another site's page with the referrer hidden is not taken for the site's own", forged.from === "http://other.ts.net:8080" && forged.topLevel === false, [forged.from, forged.topLevel]);
+
+  // A site's rules about frames are applied to frames on other sites' pages.
+  let homes = 0;
+  const countHomes = (ev) => { if (ev.data?.t === "home") homes++; };
+  addEventListener("message", countHomes);
+  from = seen.length;
+  await bridge.go("http://other.ts.net:8080/frames-refused");
+  await new Promise((r) => setTimeout(r, 2500));
+  removeEventListener("message", countHomes);
+  check("a site that forbids frames is not shown in another site's frame",
+    seen.slice(from).some((r) => r.url === "http://fake.ts.net/" && r.from === "http://other.ts.net:8080") && homes === 0, String(homes));
+
+  wait = next((d) => d.t === "framed", "a page another site may frame");
+  await bridge.go("http://other.ts.net:8080/frames-allowed");
+  const inFrame = await wait;
+  check("a site that allows the framing page is shown", inFrame.origin === SITE);
+  check("a framed page's requests are marked as the framing site's doing",
+    lastSeen("/cookie-echo").from === "http://other.ts.net:8080" && lastSeen("/cookie-echo").topLevel === false, [lastSeen("/cookie-echo").from, lastSeen("/cookie-echo").topLevel]);
+  check("a framed page's sockets are marked the same way", sockets.at(-1).from === "http://other.ts.net:8080", String(sockets.at(-1).from));
+  check("a framed page reads no cookies", inFrame.cookie === "", inFrame.cookie);
+  const byWorker = seen.findLast((r) => r.url.endsWith("/cookie-echo?worker"));
+  check("a framed page's worker is marked the same way", byWorker?.from === "http://other.ts.net:8080" && byWorker.topLevel === false, [byWorker?.from, byWorker?.topLevel]);
+
+  const bySrcdoc = seen.findLast((r) => r.url.endsWith("/cookie-echo?srcdoc"));
+  check("a framed page's srcdoc frame is marked the same way", bySrcdoc?.from === "http://other.ts.net:8080" && bySrcdoc.topLevel === false, [bySrcdoc?.from, bySrcdoc?.topLevel]);
+  // Chromium does not pass an empty frame's requests to the service worker,
+  // so there they never reach the node at all.
+  const byBlank = seen.findLast((r) => r.url.endsWith("/cookie-echo?blank"));
+  check("a framed page's empty frame is marked the same way, if its requests reach the node at all",
+    !byBlank || (byBlank.from === "http://other.ts.net:8080" && byBlank.topLevel === false), [byBlank?.from, byBlank?.topLevel]);
+
+  // The site's own policy on scripts still applies, and lets ours in.
+  wait = next((d) => d.t === "csp", "a page with a script policy");
+  await bridge.go("http://fake.ts.net/csp");
+  const policy = await wait;
+  check("a site's script policy is kept: its own scripts run, others do not", policy.relLoaded === true && policy.sneaked === false, policy);
+  check("our page script runs under a site's script policy", policy.ours === "TailnetWebSocket", policy.ours);
+
+  wait = next((d) => d.t === "page" && d.path === "/landed?from=quiet", "page after a link with no referrer");
+  await bridge.go("http://fake.ts.net/quiet");
+  await wait;
+  forged = seen.findLast((r) => r.url.endsWith("/landed?from=quiet"));
+  check("the site's own link with the referrer hidden still counts as its own", forged.from === "http://fake.ts.net", String(forged.from));
+
   // 4b. A page that changes its own address without loading.
   wait = next((d) => d.t === "spa", "address changes");
-  let from = navigatedHow.length;
+  from = navigatedHow.length;
   await bridge.go("http://fake.ts.net/spa#start");
   await wait;
   await new Promise((r) => setTimeout(r, 100));
