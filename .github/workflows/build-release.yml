@@ -1,0 +1,118 @@
+
+name: Build Porthole and Release
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential git python3 \
+            clang llvm pkg-config libssl-dev zip
+
+      - name: Install Binaryen
+        run: |
+          FILE=binaryen-version_133-x86_64-linux.tar.gz
+          curl -fL "https://github.com/WebAssembly/binaryen/releases/download/version_133/$FILE" -o "$FILE"
+          echo "2dc9c7813f5375db93d96ead4b782297af4797782a37489  $FILE" | sha256sum -c -
+          tar -xzf "$FILE"
+          echo "$PWD/binaryen-version_133/bin" >> "$GITHUB_PATH"
+
+      - name: Install Rust
+        run: |
+          rustup toolchain install 1.97.0
+          rustup default 1.97.0
+          rustup target add wasm32-unknown-unknown
+
+      - name: Install wasm-bindgen
+        run: |
+          cargo install wasm-bindgen-cli \
+            --version 0.2.130 --locked
+
+      - name: Build Porthole
+        working-directory: client
+        env:
+          CC_wasm32_unknown_unknown: /usr/bin/clang
+          AR_wasm32_unknown_unknown: /usr/bin/llvm-ar
+          RUN_TESTS: "1"
+        run: |
+          chmod +x build.sh make-notices.py
+          ./build.sh
+
+      - name: Verify and package
+        run: |
+          test -s web/client/porthole_client.js
+          test -s web/client/porthole_client_bg.wasm
+          test -s web/client/THIRD-PARTY-LICENSES.txt
+
+          mkdir -p dist
+
+          cp web/client/porthole_client.js dist/
+          cp web/client/porthole_client_bg.wasm dist/
+          cp web/client/THIRD-PARTY-LICENSES.txt dist/
+          cp LICENSE dist/
+
+          cd dist
+          zip porthole-client.zip \
+            porthole_client.js \
+            porthole_client_bg.wasm \
+            THIRD-PARTY-LICENSES.txt \
+            LICENSE
+
+          sha256sum porthole-client.zip > SHA256SUMS.txt
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: porthole-client
+          path: |
+            dist/porthole-client.zip
+            dist/SHA256SUMS.txt
+          if-no-files-found: error
+
+  release:
+    needs: build
+    runs-on: ubuntu-24.04
+
+    permissions:
+      contents: write
+
+    steps:
+      - name: Download build
+        uses: actions/download-artifact@v4
+        with:
+          name: porthole-client
+          path: dist
+
+      - name: Verify checksum
+        working-directory: dist
+        run: sha256sum -c SHA256SUMS.txt
+
+      - name: Create GitHub release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          gh release create \
+            "build-${GITHUB_RUN_NUMBER}-${GITHUB_RUN_ATTEMPT}" \
+            dist/porthole-client.zip \
+            dist/SHA256SUMS.txt \
+            --target "$GITHUB_SHA" \
+            --title "Porthole Build ${GITHUB_RUN_NUMBER}" \
+            --notes "Automated build from commit ${GITHUB_SHA}. Experimental build; not security audited." \
+            --prerelease
