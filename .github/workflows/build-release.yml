@@ -55,27 +55,29 @@ jobs:
           chmod +x build.sh make-notices.py
           ./build.sh
 
+
       - name: Verify and package
         run: |
           test -s web/client/porthole_client.js
           test -s web/client/porthole_client_bg.wasm
           test -s web/client/THIRD-PARTY-LICENSES.txt
+          test -d web/client/snippets
 
           mkdir -p dist
 
-          cp web/client/porthole_client.js dist/
-          cp web/client/porthole_client_bg.wasm dist/
-          cp web/client/THIRD-PARTY-LICENSES.txt dist/
+          cp -a web/client/. dist/
           cp LICENSE dist/
 
           cd dist
-          zip porthole-client.zip \
+          zip -r porthole-client.zip \
             porthole_client.js \
             porthole_client_bg.wasm \
             THIRD-PARTY-LICENSES.txt \
-            LICENSE
+            LICENSE \
+            snippets
 
           sha256sum porthole-client.zip > SHA256SUMS.txt
+
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
