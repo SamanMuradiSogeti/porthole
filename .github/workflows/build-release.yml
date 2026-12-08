@@ -29,9 +29,10 @@ jobs:
         run: |
           FILE=binaryen-version_133-x86_64-linux.tar.gz
           curl -fL "https://github.com/WebAssembly/binaryen/releases/download/version_133/$FILE" -o "$FILE"
-          echo "2dc9c7813f5375db93d96ead4b782297af4797782a37489  $FILE" | sha256sum -c -
+          echo "2dc9c7813f5375db93d96ead4b78222fcc3e2677bbb832297af4797782a37489  $FILE" | sha256sum -c -
           tar -xzf "$FILE"
           echo "$PWD/binaryen-version_133/bin" >> "$GITHUB_PATH"
+          "$PWD/binaryen-version_133/bin/wasm-opt" --version
 
       - name: Install Rust
         run: |
